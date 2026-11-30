@@ -1,7 +1,7 @@
 ---
 name: setup
 description: Install, restyle or remove the Mindoula Claude Meter status line, or turn its daily summary on or off.
-argument-hint: "[--style plain|powerline] [--nudge on|off] [--uninstall]"
+argument-hint: "[--style refined|labels] [--nudge on|off] [--uninstall]"
 disable-model-invocation: true
 context: fork
 model: haiku

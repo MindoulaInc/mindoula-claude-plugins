@@ -3,7 +3,7 @@
 #
 #   mindoula-meter-install                 copy the meter to ~/.claude/mindoula-meter
 #                                          and point the status line at it
-#   mindoula-meter-install --style powerline|plain
+#   mindoula-meter-install --style refined|labels
 #   mindoula-meter-install --nudge on|off  daily one-line summary at session start
 #   mindoula-meter-install --sync-only     refresh the copied scripts (used by the hook)
 #   mindoula-meter-install --uninstall     restore the previous status line
@@ -40,7 +40,11 @@ sync() {
     chmod +x "$MM_HOME"/bin/*
     echo "$want" > "$MM_HOME/VERSION"
   fi
-  [ -f "$MM_HOME/config.json" ] || echo '{"style":"plain","nudge":true}' > "$MM_HOME/config.json"
+  [ -f "$MM_HOME/config.json" ] || echo '{"style":"refined","nudge":true}' > "$MM_HOME/config.json"
+  # 0.2.0 retired the plain and powerline styles
+  if "$JQ" -e '.style == "plain" or .style == "powerline"' "$MM_HOME/config.json" >/dev/null 2>&1; then
+    "$JQ" '.style = "refined"' "$MM_HOME/config.json" > "$MM_HOME/config.json.$$" && mv "$MM_HOME/config.json.$$" "$MM_HOME/config.json"
+  fi
 }
 
 write_settings() { # jq filter
@@ -70,7 +74,11 @@ case "$action" in
 esac
 
 sync
-case "$style" in ""|plain|powerline) ;; *) echo "style must be plain or powerline" >&2; exit 2 ;; esac
+case "$style" in
+  ""|refined|labels) ;;
+  plain|powerline) echo "The $style style was retired in 0.2.0; using refined." ; style=refined ;;
+  *) echo "style must be refined or labels" >&2; exit 2 ;;
+esac
 [ -n "$style" ] && set_config style "\"$style\""
 case "$nudge" in "") ;; on) set_config nudge true ;; off) set_config nudge false ;; *) echo "nudge must be on or off" >&2; exit 2 ;; esac
 

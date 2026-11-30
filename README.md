@@ -18,13 +18,13 @@ You need read access to this repository. Then start Claude Code and run `/mindou
 A status line and a daily report that show what your Claude Code sessions cost and what to do about it.
 
 ```
-Opus 5.5  medium  |  example-app  main*
-ctx [#######---] 148K/200K  |  cache warm 52m 97% hit  |  ~$3.10 session  ~$11.40 today
-> past 150K: finish this task, or /mindoula-meter:handoff and start fresh
+Opus 5.5 · medium   example-app  main*
+━━━━━━━━━━━━ 148K / 200K   ● warm 52m 97% hit   ~$3.10 session · ~$11.40 today
+↳ past 150K: finish this task, or /mindoula-meter:handoff and start fresh
 ```
 
 - **Line 1:** model, effort level (and fast mode), project folder and git branch.
-- **Line 2:** context size against 200K (green under 100K, yellow to 150K, red past it), whether the prompt cache is warm, how long it has left and its hit rate, and the estimated cost of this session and of today on this machine.
+- **Line 2:** a bar showing context size against 200K (green under 100K, yellow to 150K, red past it), whether the prompt cache is warm, how long it has left and its hit rate, and the estimated cost of this session and of today on this machine.
 - **Tip line:** appears only when one thing needs attention: past 150K or 200K, a cold cache about to be re-written (with what that costs), a cache about to expire, or an older model version.
 
 Commands:
@@ -32,7 +32,7 @@ Commands:
 | Command | What it does |
 |---|---|
 | `/mindoula-meter:setup` | Point your status line at the meter (your previous one is saved) |
-| `/mindoula-meter:setup --style powerline` | Powerline look; needs a Nerd Font in your terminal |
+| `/mindoula-meter:setup --style labels` | Adds "context", "cache" and "cost" labels; best in terminals at least 100 columns wide |
 | `/mindoula-meter:setup --nudge off` | Turn off the one-line summary at the first session of the day |
 | `/mindoula-meter:setup --uninstall` | Put your previous status line back |
 | `/mindoula-meter:handoff` | Write a short handoff note so you can `/clear` and continue in a fresh session (add a focus, e.g. `/mindoula-meter:handoff the login bug`) |
@@ -59,6 +59,6 @@ To read the report without using a model turn, type `! ~/.claude/mindoula-meter/
 
 ## Maintaining
 
-- `plugins/mindoula-meter/test/run.sh` renders every status line state from `test/fixtures/` (`STYLE=powerline test/run.sh` for the other style).
+- `plugins/mindoula-meter/test/run.sh` renders every status line state from `test/fixtures/` (`STYLE=labels test/run.sh` for the labelled style).
 - Update `lib/prices.json` from https://platform.claude.com/docs/en/about-claude/pricing when a model ships or prices change, set its `read` date, and bump `version` in both `plugin.json` and `.claude-plugin/marketplace.json`. The SessionStart hook copies the new scripts into `~/.claude/mindoula-meter/` on the next session.
-- Keep every file ASCII-only (glyphs are written as `printf` byte escapes) and runnable on macOS's bash 3.2.
+- Keep every script ASCII-only (glyphs are written as `printf` byte escapes) and runnable on macOS's bash 3.2. The status line uses only standard Unicode characters, so no Nerd Font is needed.
