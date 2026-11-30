@@ -20,7 +20,7 @@ A status line and a daily report that show what your Claude Code sessions cost a
 ```
 Opus 5.5  medium  |  example-app  main*
 ctx [#######---] 148K/200K  |  cache warm 52m 97% hit  |  ~$3.10 session  ~$11.40 today
-> past 150K: finish this task, or hand off with a short summary.
+> past 150K: finish this task, or /mindoula-meter:handoff and start fresh
 ```
 
 - **Line 1:** model, effort level (and fast mode), project folder and git branch.

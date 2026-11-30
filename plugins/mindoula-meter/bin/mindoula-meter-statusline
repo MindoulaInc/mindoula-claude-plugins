@@ -160,20 +160,21 @@ ident="$model"
 [ -n "$effort" ] && ident+="  $effort"
 [ -n "$fast" ] && ident+="  fast"
 
-# ---- tip: one at a time, highest-value first
+# ---- tip: one at a time, highest-value first. Keep each under ~80 characters:
+# Claude Code truncates the status line to the terminal width.
 tip=""
 if [ "${observed:-0}" = 1 ] && [ "${warm:-0}" != 1 ] && [ "${recache:-0}" -ge 20000 ]; then
-  tip="cache cold: next turn re-writes ~$(fmt_k "$recache") tokens (~\$$(fmt_usd "$rewrite")). Cheaper: /mindoula-meter:handoff, then /clear."
+  tip="cache cold: next turn re-writes ~$(fmt_k "$recache") (~\$$(fmt_usd "$rewrite")). Try /mindoula-meter:handoff"
 elif [ "$ctx" -ge 200000 ]; then
-  tip="past 200K: start fresh. Run /mindoula-meter:handoff, then /clear and continue from the note."
+  tip="past 200K: start fresh with /mindoula-meter:handoff, then /clear"
 elif [ "$ctx" -ge 150000 ]; then
-  tip="past 150K: finish this task, or run /mindoula-meter:handoff and start fresh."
+  tip="past 150K: finish this task, or /mindoula-meter:handoff and start fresh"
 elif [ "${observed:-0}" = 1 ] && [ "${warm:-0}" = 1 ] && [ "$left" -gt 0 ] && [ "$left" -lt 300 ] && [ "$ctx" -ge 50000 ]; then
-  tip="cache expires in $(( (left + 59) / 60 ))m: send the next turn now, or /compact before a break."
+  tip="cache expires in $(( (left + 59) / 60 ))m: send the next turn, or /compact before a break"
 elif [ "${current:-ok}" = old ]; then
-  tip="older model version: /model opus or /model sonnet uses the current one."
+  tip="older model version: /model opus or /model sonnet uses the current one"
 elif [ "${miss_at:-0}" -gt 0 ] && [ $(( now - miss_at )) -lt 120 ] && [ -n "$miss_cause" ]; then
-  tip="cache rebuilt ($miss_cause): pick the model and effort at the start, then leave them."
+  tip="cache rebuilt ($miss_cause): set model and effort at the start, then leave them"
 fi
 
 # ---- render
