@@ -11,7 +11,7 @@
       "name": "mindoula-meter",
       "source": "./plugins/mindoula-meter",
       "description": "Status line and daily report that show what your Claude Code sessions cost and what to do about it.",
-      "version": "0.1.1"
+      "version": "0.1.2"
     }
   ]
 }

@@ -134,7 +134,7 @@ lever=$("$JQ" -r '
   def m: (. * 100 | round / 100 | tostring) | if test("\\.") then (if test("\\.[0-9]$") then . + "0" else . end) else . + ".00" end;
   (.total + 1e-9) as $t
   | [ (if .big_usd / $t >= 0.25 then {s: (.big_usd * 0.5),
-        x: "\(.big_usd / $t * 100 | round)% of your cost was requests past 200K. Start fresh sooner: /clear, then a short summary."} else empty end),
+        x: "\(.big_usd / $t * 100 | round)% of your cost was requests past 200K. Start fresh sooner: /mindoula-meter:handoff, then /clear."} else empty end),
       (if .rebuild_usd / $t >= 0.08 then {s: (.rebuild_usd * 0.8),
         x: "\(.rebuilds) cache rebuilds cost ~$\(.rebuild_usd | m). Avoid resuming cold sessions and switching model or effort mid-session."} else empty end),
       (if .old_saving >= 1 then {s: .old_saving,
