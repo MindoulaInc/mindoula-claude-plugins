@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# Mindoula Claude Meter: status line for Claude Code.
+#
+# Reads the status line JSON that Claude Code sends on stdin and prints two
+# lines (identity, meter) plus one tip line when a threshold trips. Every cost
+# is a local estimate at list price. No network calls; the only file it reads
+# besides stdin is the meter's own cache of today's estimated cost.
+#
+# Settings (environment or ~/.claude/mindoula-meter/config.json):
+#   style  plain (default) | powerline (needs a Nerd Font)
+#   NO_COLOR set to anything disables colour.
+
+set -u
+
+MM_HOME="${MINDOULA_METER_HOME:-$HOME/.claude/mindoula-meter}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PRICES="$HERE/../lib/prices.json"
+JQ=/usr/bin/jq
+[ -x "$JQ" ] || JQ=jq
+
+input=$(cat)
+now=$(date +%s)
+today=$(date +%Y-%m-%d)
+
+style="${MINDOULA_METER_STYLE:-}"
+if [ -z "$style" ] && [ -f "$MM_HOME/config.json" ]; then
+  style=$("$JQ" -r '.style // empty' "$MM_HOME/config.json" 2>/dev/null)
+fi
+[ -n "$style" ] || style=plain
+
+# One jq pass extracts and derives everything the layout needs. Fields are
+# joined with the ASCII unit separator, because read collapses empty fields
+# between whitespace separators such as tab.
+IFS=$'\x1f' read -r model effort fast proj ctx observed warm ttl expires hit recache \
+  scost current rewrite miss_at miss_cause < <(
+  "$JQ" -r --slurpfile P "$PRICES" '
+    def num: if type == "number" then . else 0 end;
+    ($P[0]) as $p
+    | (.model.id // "" | sub("-[0-9]{8}$"; "")) as $mid
+    | ($p.models[$mid]) as $known
+    | (if $known then $known
+       elif ($mid | test("fable")) then $p.models[$p.family_fallback.fable]
+       elif ($mid | test("opus")) then $p.models[$p.family_fallback.opus]
+       elif ($mid | test("sonnet")) then $p.models[$p.family_fallback.sonnet]
+       elif ($mid | test("haiku")) then $p.models[$p.family_fallback.haiku]
+       else null end) as $price
+    | (.context_window.current_usage // {}) as $u
+    | (($u.input_tokens | num) + ($u.cache_read_input_tokens | num)
+       + ($u.cache_creation_input_tokens | num)) as $ctx
+    | (.prompt_cache // {}) as $pc
+    | ($pc.recache_tokens_if_cold | num) as $re
+    | [ (.model.display_name // "Claude"),
+        (.effort.level // ""),
+        (if .fast_mode == true then "fast" else "" end),
+        (.workspace.project_dir // .workspace.current_dir // .cwd // ""),
+        $ctx,
+        (if $pc.caching_observed == true then "1" else "0" end),
+        (if $pc.warm == true then "1" else "0" end),
+        ($pc.ttl // ""),
+        ($pc.expires_at | num),
+        (($pc.hit_ratio | num) * 100 | floor),
+        $re,
+        ((.cost.total_cost_usd | num) * 100 | round / 100),
+        (if $known == null and $price != null then "old"
+         elif $known and ($known.current | not) then "old" else "ok" end),
+        (if $price then
+           ($re * (if ($pc.ttl // "5m") == "1h" then $price.write_1h else $price.write_5m end) / 1e6
+            * 100 | round / 100)
+         else 0 end),
+        ($pc.last_miss_at | num),
+        ($pc.last_miss_cause // "" | tostring | gsub("[\t\n]"; " "))
+      ] | map(tostring) | join("\u001f")
+  ' <<<"$input" 2>/dev/null
+)
+
+# ---- today's estimated cost, from the meter's cache (refreshed in the background)
+today_cost=""
+cache="$MM_HOME/today.json"
+stale=1
+if [ -f "$cache" ]; then
+  read -r cdate ccost cat_ < <("$JQ" -r '[.date, .cost, .computed_at] | map(tostring) | join(" ")' "$cache" 2>/dev/null)
+  if [ "${cdate:-}" = "$today" ]; then
+    today_cost="$ccost"
+    [ $((now - ${cat_:-0})) -lt 300 ] && stale=0
+  fi
+fi
+if [ "$stale" = 1 ] && [ -x "$HERE/mindoula-meter-report" ]; then
+  mkdir -p "$MM_HOME" 2>/dev/null
+  if mkdir "$MM_HOME/.refresh.lock" 2>/dev/null; then
+    ( "$HERE/mindoula-meter-report" --today-cache >/dev/null 2>&1; rmdir "$MM_HOME/.refresh.lock" 2>/dev/null ) &
+    disown 2>/dev/null
+  elif [ -n "$(find "$MM_HOME/.refresh.lock" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then
+    rmdir "$MM_HOME/.refresh.lock" 2>/dev/null
+  fi
+fi
+
+# ---- git branch (cheap: no untracked scan)
+folder="${proj##*/}"
+branch=""
+dirty=""
+if [ -n "$proj" ] && git -C "$proj" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  branch=$(git -C "$proj" --no-optional-locks branch --show-current 2>/dev/null)
+  [ -z "$branch" ] && branch=$(git -C "$proj" --no-optional-locks rev-parse --short HEAD 2>/dev/null)
+  if ! git -C "$proj" --no-optional-locks diff --quiet --ignore-submodules HEAD 2>/dev/null; then
+    dirty="*"
+  fi
+fi
+
+# ---- colours
+if [ -n "${NO_COLOR:-}" ]; then
+  C_RESET="" C_BOLD="" C_DIM="" C_TEAL="" C_OK="" C_WARN="" C_BAD=""
+else
+  e=$'\033'
+  C_RESET="$e[0m" C_BOLD="$e[1m" C_DIM="$e[38;5;245m" C_TEAL="$e[38;5;38m"
+  C_OK="$e[38;5;71m" C_WARN="$e[38;5;178m" C_BAD="$e[38;5;167m"
+fi
+
+fmt_k() { # tokens -> 148K / 1.2M
+  local t=${1:-0}
+  if [ "$t" -ge 1000000 ]; then awk -v t="$t" 'BEGIN{printf "%.1fM", t/1000000}'
+  else echo "$((t / 1000))K"; fi
+}
+fmt_usd() { awk -v v="${1:-0}" 'BEGIN{ if (v >= 100) printf "%.0f", v; else printf "%.2f", v }'; }
+
+ctx=${ctx:-0}
+if [ "$ctx" -ge 150000 ]; then ctx_c=$C_BAD
+elif [ "$ctx" -ge 100000 ]; then ctx_c=$C_WARN
+else ctx_c=$C_OK; fi
+
+G_FULL=$(printf '\xe2\x96\xa0')   # U+25A0
+G_EMPTY=$(printf '\xe2\x96\xa1')  # U+25A1
+cells=$(( ctx * 10 / 200000 ))
+[ "$cells" -gt 10 ] && cells=10
+bar=""
+for ((i = 0; i < 10; i++)); do
+  if [ "$i" -lt "$cells" ]; then bar+="$G_FULL"; else bar+="$G_EMPTY"; fi
+done
+if [ "$ctx" -eq 0 ]; then ctx_txt="ctx new"
+else ctx_txt="ctx $bar $(fmt_k "$ctx")/200K"; fi
+
+left=$(( ${expires:-0} - now ))
+cache_c=$C_DIM
+cache_txt="cache -"
+if [ "${observed:-0}" = 1 ]; then
+  if [ "${warm:-0}" = 1 ] && [ "$left" -gt 0 ]; then
+    if [ "$left" -ge 3600 ]; then mins=60; else mins=$(( (left + 59) / 60 )); fi
+    cache_txt="cache warm ${mins}m ${hit}% hit"
+    if [ "$left" -lt 300 ]; then cache_c=$C_WARN; else cache_c=$C_OK; fi
+  else
+    cache_txt="cache cold"
+    cache_c=$C_BAD
+  fi
+fi
+
+cost_txt="~\$$(fmt_usd "$scost") session"
+if [ -n "$today_cost" ]; then cost_txt+="  ~\$$(fmt_usd "$today_cost") today"
+else cost_txt+="  today ..."; fi
+
+ident="$model"
+[ -n "$effort" ] && ident+="  $effort"
+[ -n "$fast" ] && ident+="  fast"
+
+# ---- tip: one at a time, highest-value first
+tip=""
+if [ "${observed:-0}" = 1 ] && [ "${warm:-0}" != 1 ] && [ "${recache:-0}" -ge 20000 ]; then
+  tip="cache cold: next turn re-writes ~$(fmt_k "$recache") tokens (~\$$(fmt_usd "$rewrite")). Cheaper: /mindoula-meter:handoff, then /clear."
+elif [ "$ctx" -ge 200000 ]; then
+  tip="past 200K: start fresh. Run /mindoula-meter:handoff, then /clear and continue from the note."
+elif [ "$ctx" -ge 150000 ]; then
+  tip="past 150K: finish this task, or run /mindoula-meter:handoff and start fresh."
+elif [ "${observed:-0}" = 1 ] && [ "${warm:-0}" = 1 ] && [ "$left" -gt 0 ] && [ "$left" -lt 300 ] && [ "$ctx" -ge 50000 ]; then
+  tip="cache expires in $(( (left + 59) / 60 ))m: send the next turn now, or /compact before a break."
+elif [ "${current:-ok}" = old ]; then
+  tip="older model version: /model opus or /model sonnet uses the current one."
+elif [ "${miss_at:-0}" -gt 0 ] && [ $(( now - miss_at )) -lt 120 ] && [ -n "$miss_cause" ]; then
+  tip="cache rebuilt ($miss_cause): pick the model and effort at the start, then leave them."
+fi
+
+# ---- render
+if [ "$style" = powerline ] && [ -z "${NO_COLOR:-}" ]; then
+  SEP=$(printf '\xee\x82\xb0')
+  seg_line() { # args: bg fg text [bg fg text ...]
+    local out="" prev="" bg fg txt
+    while [ "$#" -ge 3 ]; do
+      bg=$1 fg=$2 txt=$3; shift 3
+      if [ -n "$prev" ]; then out+="$e[48;5;${bg}m$e[38;5;${prev}m$SEP"; fi
+      out+="$e[48;5;${bg}m$e[38;5;${fg}m $txt "
+      prev=$bg
+    done
+    printf '%s%s[0m%s[38;5;%sm%s%s[0m\n' "$out" "$e" "$e" "$prev" "$SEP" "$e"
+  }
+  ctx_bg=28; [ "$ctx" -ge 100000 ] && ctx_bg=136; [ "$ctx" -ge 150000 ] && ctx_bg=124
+  cache_bg=239; [ "$cache_c" = "$C_OK" ] && cache_bg=28; [ "$cache_c" = "$C_WARN" ] && cache_bg=136; [ "$cache_c" = "$C_BAD" ] && cache_bg=124
+  args=(31 231 "$(printf '\xf3\xb0\x9a\xa9') $ident")
+  [ -n "$folder" ] && args+=(239 231 "$(printf '\xef\x81\xbb') $folder")
+  [ -n "$branch" ] && args+=(24 231 "$(printf '\xee\x82\xa0') $branch$dirty")
+  seg_line "${args[@]}"
+  seg_line "$ctx_bg" 231 "$ctx_txt" "$cache_bg" 231 "$cache_txt" 236 231 "$cost_txt"
+else
+  sep="${C_DIM}  |  ${C_RESET}"
+  line1="${C_BOLD}${C_TEAL}${ident}${C_RESET}"
+  if [ -n "$folder" ]; then
+    line1+="${sep}${folder}"
+    [ -n "$branch" ] && line1+="  ${C_DIM}${branch}${dirty}${C_RESET}"
+  fi
+  printf '%s\n' "$line1"
+  printf '%s\n' "${ctx_c}${ctx_txt}${C_RESET}${sep}${cache_c}${cache_txt}${C_RESET}${sep}${cost_txt}"
+fi
+[ -n "$tip" ] && printf '%s\n' "${C_WARN}> ${tip}${C_RESET}"
+exit 0

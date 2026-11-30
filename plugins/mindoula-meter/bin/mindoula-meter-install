@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Install, update or remove the Mindoula Claude Meter status line.
+#
+#   mindoula-meter-install                 copy the meter to ~/.claude/mindoula-meter
+#                                          and point the status line at it
+#   mindoula-meter-install --style powerline|plain
+#   mindoula-meter-install --nudge on|off  daily one-line summary at session start
+#   mindoula-meter-install --sync-only     refresh the copied scripts (used by the hook)
+#   mindoula-meter-install --uninstall     restore the previous status line
+#
+# The previous statusLine setting is saved once, before the first change, in
+# ~/.claude/mindoula-meter/previous-statusline.json.
+set -u
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MM_HOME="${MINDOULA_METER_HOME:-$HOME/.claude/mindoula-meter}"
+SETTINGS="${MINDOULA_METER_SETTINGS:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json}"
+JQ=/usr/bin/jq
+[ -x "$JQ" ] || JQ=jq
+
+action=install style="" nudge=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --sync-only) action=sync; shift ;;
+    --uninstall) action=uninstall; shift ;;
+    --style) style="${2:-}"; shift 2 ;;
+    --nudge) nudge="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+sync() {
+  local want have
+  want=$("$JQ" -r '.version' "$ROOT/.claude-plugin/plugin.json" 2>/dev/null)
+  have=$(cat "$MM_HOME/VERSION" 2>/dev/null || true)
+  if [ "$want" != "$have" ] || [ ! -x "$MM_HOME/bin/mindoula-meter-statusline" ]; then
+    mkdir -p "$MM_HOME/bin" "$MM_HOME/lib"
+    cp "$ROOT"/bin/mindoula-meter-statusline "$ROOT"/bin/mindoula-meter-report "$MM_HOME/bin/"
+    cp "$ROOT"/lib/prices.json "$MM_HOME/lib/"
+    chmod +x "$MM_HOME"/bin/*
+    echo "$want" > "$MM_HOME/VERSION"
+  fi
+  [ -f "$MM_HOME/config.json" ] || echo '{"style":"plain","nudge":true}' > "$MM_HOME/config.json"
+}
+
+write_settings() { # jq filter
+  local tmp="$SETTINGS.mindoula-meter.$$"
+  [ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
+  "$JQ" "$@" "$SETTINGS" > "$tmp" && "$JQ" -e . "$tmp" >/dev/null && mv "$tmp" "$SETTINGS" || { rm -f "$tmp"; echo "could not update $SETTINGS" >&2; exit 1; }
+}
+
+set_config() { # key value(json)
+  local tmp="$MM_HOME/config.json.$$"
+  "$JQ" --arg k "$1" --argjson v "$2" '.[$k] = $v' "$MM_HOME/config.json" > "$tmp" && mv "$tmp" "$MM_HOME/config.json"
+}
+
+case "$action" in
+  sync) sync; exit 0 ;;
+  uninstall)
+    if [ -f "$MM_HOME/previous-statusline.json" ]; then
+      prev=$(cat "$MM_HOME/previous-statusline.json")
+      if [ "$prev" = null ]; then write_settings 'del(.statusLine)'
+      else write_settings --argjson p "$prev" '.statusLine = $p'; fi
+      echo "Restored the previous status line. Restart Claude Code or start a new session to see it."
+    else
+      write_settings 'if (.statusLine.command // "" | test("mindoula-meter")) then del(.statusLine) else . end'
+      echo "Removed the meter status line."
+    fi
+    exit 0 ;;
+esac
+
+sync
+case "$style" in ""|plain|powerline) ;; *) echo "style must be plain or powerline" >&2; exit 2 ;; esac
+[ -n "$style" ] && set_config style "\"$style\""
+case "$nudge" in "") ;; on) set_config nudge true ;; off) set_config nudge false ;; *) echo "nudge must be on or off" >&2; exit 2 ;; esac
+
+cmd="$MM_HOME/bin/mindoula-meter-statusline"
+current=$("$JQ" -c '.statusLine // null' "$SETTINGS" 2>/dev/null || echo null)
+if [ ! -f "$MM_HOME/previous-statusline.json" ] && ! printf '%s' "$current" | grep -q mindoula-meter; then
+  printf '%s\n' "$current" > "$MM_HOME/previous-statusline.json"
+fi
+write_settings --arg c "$cmd" '.statusLine = {type: "command", command: $c, padding: 0}'
+"$JQ" -r '"Mindoula Claude Meter installed (style: \(.style), daily summary: \(if .nudge then "on" else "off" end))."' "$MM_HOME/config.json"
+echo "It appears after your next message. Undo any time with: mindoula-meter-install --uninstall"

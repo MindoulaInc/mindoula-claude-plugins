@@ -1,0 +1,9 @@
+{
+  "name": "mindoula-meter",
+  "version": "0.1.1",
+  "description": "Mindoula Claude Meter: a status line with context, cache and cost at a glance, plus a daily usage report. Local only, estimates at list price.",
+  "author": {
+    "name": "Mindoula Security & DevOps"
+  },
+  "license": "UNLICENSED"
+}

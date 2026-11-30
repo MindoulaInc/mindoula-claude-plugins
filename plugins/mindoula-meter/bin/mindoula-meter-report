@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Mindoula Claude Meter: daily usage report from local Claude Code session logs.
+#
+#   mindoula-meter-report               full report: yesterday, the last 7 days, one tip
+#   mindoula-meter-report --days N      same, over N days
+#   mindoula-meter-report --today-cache refresh today's estimate for the status line
+#   mindoula-meter-report --nudge       one-line summary, at most once a day (hook)
+#
+# Reads only usage metadata (model, timestamps, token counts) from the session
+# logs under ~/.claude/projects; message content is never extracted or written.
+# Every figure is an estimate at list price from lib/prices.json, covering this
+# machine only (not claude.ai, other devices, or seats billed elsewhere).
+
+set -u
+
+MM_HOME="${MINDOULA_METER_HOME:-$HOME/.claude/mindoula-meter}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PRICES="$HERE/../lib/prices.json"
+PROJECTS="${MINDOULA_METER_PROJECTS:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects}"
+JQ=/usr/bin/jq
+[ -x "$JQ" ] || JQ=jq
+
+mode=report
+days=7
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --days) days="${2:-7}"; shift 2 ;;
+    --today-cache) mode=today; shift ;;
+    --nudge) mode=nudge; shift ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+case "$days" in ''|*[!0-9]*) days=7 ;; esac
+[ "$days" -lt 1 ] && days=1
+[ "$days" -gt 30 ] && days=30
+
+mkdir -p "$MM_HOME" 2>/dev/null
+today=$(date +%Y-%m-%d)
+now=$(date +%s)
+
+if [ "$mode" = nudge ]; then
+  enabled=$("$JQ" -r 'if .nudge == false then "no" else "yes" end' "$MM_HOME/config.json" 2>/dev/null || echo yes)
+  [ "$enabled" = no ] && exit 0
+  last=$(cat "$MM_HOME/last-nudge" 2>/dev/null || true)
+  [ "$last" = "$today" ] && exit 0
+fi
+
+if [ "$mode" = today ]; then span=0; else span=$days; fi
+start=$(date -v-"${span}"d +%Y-%m-%d 2>/dev/null || date -d "-${span} days" +%Y-%m-%d)
+
+# Usage records only: the grep keeps assistant lines, jq keeps the usage fields.
+records() {
+  [ -d "$PROJECTS" ] || return 0
+  find "$PROJECTS" -name '*.jsonl' -newermt "$start" -print0 2>/dev/null \
+    | xargs -0 grep -h '"type":"assistant"' 2>/dev/null \
+    | "$JQ" -c -R --arg start "$start" '
+        fromjson? | select(.type == "assistant" and .message.usage != null
+                           and (.message.model // "") != "<synthetic>")
+        | (.timestamp // "" | sub("\\.[0-9]+Z$"; "Z") | (fromdateiso8601? // null)) as $t
+        | select($t != null)
+        | ($t | strflocaltime("%Y-%m-%d")) as $d
+        | select($d >= $start)
+        | {id: (.message.id // .requestId // .uuid), d: $d, t: $t,
+           s: (.sessionId // ""), side: (.isSidechain == true),
+           f: (.cwd // "" | split("/") | last),
+           m: (.message.model // ""), u: .message.usage}' 2>/dev/null
+}
+
+# Price every record, then aggregate. Output is one JSON summary.
+summary=$(records | "$JQ" -s --slurpfile P "$PRICES" --arg today "$today" '
+  def n: if type == "number" then . else 0 end;
+  ($P[0]) as $p
+  | def lookup($mid):
+      ($mid | sub("-[0-9]{8}$"; "")) as $k
+      | if $p.models[$k] then {k: $k, price: $p.models[$k], known: true}
+        else ([ "fable", "opus", "sonnet", "haiku" ] | map(select(. as $f | $k | test($f))) | first) as $fam
+        | if $fam then {k: $p.family_fallback[$fam], price: $p.models[$p.family_fallback[$fam]], known: false}
+          else null end end;
+    def cost($r; $price):
+      ($r.u) as $u
+      | ($u.cache_creation // {}) as $cc
+      | ($cc.ephemeral_5m_input_tokens | n) as $w5x | ($cc.ephemeral_1h_input_tokens | n) as $w1
+      | (if ($w5x + $w1) == 0 then ($u.cache_creation_input_tokens | n) else $w5x end) as $w5
+      | ($u.input_tokens | n) as $in | ($u.cache_read_input_tokens | n) as $rd | ($u.output_tokens | n) as $out
+      | ($in + $rd + $w5 + $w1) as $prompt
+      | (if $price.long_threshold and $prompt > $price.long_threshold then $price.long else $price end) as $c
+      | ((if $u.speed == "fast" then ($price.fast_multiplier // 1) else 1 end)
+         * (if $u.inference_geo == "us" then $p.us_multiplier else 1 end)) as $mult
+      | { prompt: $prompt, writes: ($w5 + $w1), read: $rd,
+          usd: ((($in * $c.input) + ($w5 * $c.write_5m) + ($w1 * $c.write_1h) + ($rd * $c.read) + ($out * $c.output)) / 1e6 * $mult
+                + (($u.server_tool_use.web_search_requests | n) * 0.01)),
+          write_usd: ((($w5 * $c.write_5m) + ($w1 * $c.write_1h)) / 1e6 * $mult) };
+  unique_by(.id)
+  | map(. as $r | lookup($r.m) as $l
+        | if $l == null then empty else
+          cost($r; $l.price) as $c
+          | (if ($l.price.current | not) or ($l.known | not) then
+               ($p.models[$p.family_fallback[$l.price.family]]) as $cur
+               | cost($r; $cur).usd else $c.usd end) as $cur_usd
+          | $r + $c + {k: $l.k, known: $l.known, family: $l.price.family,
+                       old: (($l.price.current | not) or ($l.known | not)), cur_usd: $cur_usd,
+                       rebuild: ($c.writes > 50000 and $c.read < $c.writes)}
+          end)
+  | . as $all
+  | {
+      today: ($all | map(select(.d == $today)) | map(.usd) | add // 0),
+      total: ($all | map(.usd) | add // 0),
+      requests: ($all | length),
+      by_day: ($all | group_by(.d) | map({d: .[0].d, usd: (map(.usd) | add), req: length,
+                 big: ((map(select(.prompt > 200000) | .usd) | add // 0) / ((map(.usd) | add) + 1e-9)),
+                 hit: ((map(.read) | add) / ((map(.prompt) | add) + 1e-9))})),
+      by_model: ($all | group_by(.k) | map({k: .[0].k, usd: (map(.usd) | add), unpriced: (.[0].known | not)}) | sort_by(-.usd)),
+      big_usd: ($all | map(select(.prompt > 200000) | .usd) | add // 0),
+      rebuilds: ($all | map(select(.rebuild)) | length),
+      rebuild_usd: ($all | map(select(.rebuild) | .write_usd) | add // 0),
+      old_usd: ($all | map(select(.old) | .usd) | add // 0),
+      old_saving: ($all | map(select(.old) | (.usd - .cur_usd)) | add // 0),
+      opus_usd: ($all | map(select(.family == "opus") | .usd) | add // 0),
+      side_usd: ($all | map(select(.side) | .usd) | add // 0),
+      sessions: ($all | group_by(.s) | map({f: .[0].f, t: (map(.t) | min), usd: (map(.usd) | add)}) | sort_by(-.usd) | .[0:3])
+    }')
+[ -n "$summary" ] || summary='{"today":0,"total":0,"requests":0,"by_day":[],"by_model":[]}'
+
+if [ "$mode" = today ]; then
+  tmp="$MM_HOME/today.json.$$"
+  "$JQ" -c --arg d "$today" --argjson now "$now" '{date: $d, cost: ((.today * 100 | round) / 100), computed_at: $now}' <<<"$summary" > "$tmp" \
+    && mv "$tmp" "$MM_HOME/today.json"
+  exit 0
+fi
+
+# The single biggest lever, by a rough estimate of what it would save.
+lever=$("$JQ" -r '
+  def m: (. * 100 | round / 100 | tostring) | if test("\\.") then (if test("\\.[0-9]$") then . + "0" else . end) else . + ".00" end;
+  (.total + 1e-9) as $t
+  | [ (if .big_usd / $t >= 0.25 then {s: (.big_usd * 0.5),
+        x: "\(.big_usd / $t * 100 | round)% of your cost was requests past 200K. Start fresh sooner: /clear, then a short summary."} else empty end),
+      (if .rebuild_usd / $t >= 0.08 then {s: (.rebuild_usd * 0.8),
+        x: "\(.rebuilds) cache rebuilds cost ~$\(.rebuild_usd | m). Avoid resuming cold sessions and switching model or effort mid-session."} else empty end),
+      (if .old_saving >= 1 then {s: .old_saving,
+        x: "~$\(.old_saving | m) went to older model versions. Use the opus or sonnet alias, not a pinned version."} else empty end),
+      (if .opus_usd / $t >= 0.8 and .side_usd / $t < 0.05 then {s: ($t * 0.05),
+        x: "Almost everything ran on Opus in the main session. Hand searches and log triage to a subagent on Haiku."} else empty end)
+    ] | sort_by(-.s) | (first.x // "No big lever this period. Keep sessions small and the cache warm.")
+' <<<"$summary")
+
+if [ "$mode" = nudge ]; then
+  yday=$(date -v-1d +%Y-%m-%d 2>/dev/null || date -d "-1 day" +%Y-%m-%d)
+  line=$("$JQ" -r --arg today "$today" --arg yday "$yday" --argjson days "$days" --arg lever "$lever" '
+  def m: (. * 100 | round / 100 | tostring) | if test("\\.") then (if test("\\.[0-9]$") then . + "0" else . end) else . + ".00" end;
+    (.by_day | map(select(.d < $today))) as $past
+    | ($past | map(select(.d == $yday)) | first.usd // 0) as $y
+    | if ($past | length) == 0 then empty
+      else "Claude meter: yesterday ~$\($y | m), 7-day average ~$\(($past | map(.usd) | add) / $days | m) a day. \($lever) Full report: /mindoula-meter:report" end
+  ' <<<"$summary")
+  echo "$today" > "$MM_HOME/last-nudge"
+  [ -n "$line" ] && "$JQ" -nc --arg m "$line" '{systemMessage: $m}'
+  exit 0
+fi
+
+"$JQ" -r --arg start "$start" --arg today "$today" --arg lever "$lever" --slurpfile P "$PRICES" '
+  def usd: (. * 100 | round / 100) as $v | "~$" + ($v | tostring | if test("\\.") then (if test("\\.[0-9]$") then . + "0" else . end) else . + ".00" end);
+  def pad($w): tostring | if length >= $w then . else . + (" " * ($w - length)) end;
+  def lpad($w): tostring | if length >= $w then . else (" " * ($w - length)) + . end;
+  def pct: (. * 100 | round | tostring) + "%";
+  def name: sub("^claude-"; "") | gsub("-"; " ") | sub(" (?<a>[0-9]+) (?<b>[0-9]+)$"; " \(.a).\(.b)") | sub("^(?<f>.)"; .f | ascii_upcase);
+  "Mindoula Claude Meter: \($start) to \($today), estimated at list price",
+  "",
+  ("Day" | pad(14)) + ("Cost" | lpad(10)) + ("Requests" | lpad(10)) + ("Past 200K" | lpad(11)) + ("Cache hit" | lpad(11)),
+  (.by_day[] | ((.d + (if .d == $today then " *" else "" end)) | pad(14)) + (.usd | usd | lpad(10)) + (.req | lpad(10)) + (.big | pct | lpad(11)) + (.hit | pct | lpad(11))),
+  ("Total" | pad(14)) + (.total | usd | lpad(10)) + (.requests | lpad(10)),
+  "  * today so far",
+  "",
+  "By model:  " + ([.by_model[] | select(.usd >= 0.005) | "\(.k | name) \(.usd | usd)" + (if .unpriced then " (unpriced, family rate)" else "" end)] | join("  |  ")),
+  "Past 200K: \(.big_usd | usd) of \(.total | usd)   Cache rebuilds: \(.rebuilds // 0), \(.rebuild_usd // 0 | usd)",
+  (if (.sessions | length) > 0 then
+     "Top sessions:  " + ([.sessions[] | "\(.f) \(.t | strflocaltime("%m-%d %H:%M")) \(.usd | usd)"] | join("  |  "))
+   else empty end),
+  "",
+  "Biggest lever: \($lever)",
+  "",
+  "Estimates at list price (\($P[0].source | sub("^https://"; "")), read \($P[0].read)).",
+  "From the session logs on this machine only: claude.ai, other devices and side calls",
+  "(web search, web fetch) are not included, so the real figure runs a little higher."
+' <<<"$summary"

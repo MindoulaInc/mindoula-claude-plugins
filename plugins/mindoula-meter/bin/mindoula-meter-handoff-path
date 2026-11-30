@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Print (and create the folder for) the handoff note path for a project folder.
+#   mindoula-meter-handoff-path [project-dir]
+set -u
+MM_HOME="${MINDOULA_METER_HOME:-$HOME/.claude/mindoula-meter}"
+dir="${1:-$PWD}"
+name=$(basename "$dir" | tr -c 'A-Za-z0-9._-' '-' | sed 's/-*$//')
+[ -n "$name" ] || name=session
+mkdir -p "$MM_HOME/handoffs"
+echo "$MM_HOME/handoffs/$name.md"

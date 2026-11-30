@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# SessionStart hook: keep the stable copy of the meter in sync with the
+# installed plugin version, then print the once-a-day summary (if any) as a
+# systemMessage. Prints nothing else on stdout, so nothing enters the model's
+# context.
+set -u
+ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+MM_HOME="${MINDOULA_METER_HOME:-$HOME/.claude/mindoula-meter}"
+"$ROOT/bin/mindoula-meter-install" --sync-only >/dev/null 2>&1
+if [ -x "$MM_HOME/bin/mindoula-meter-report" ]; then
+  "$MM_HOME/bin/mindoula-meter-report" --nudge 2>/dev/null
+fi
+exit 0
